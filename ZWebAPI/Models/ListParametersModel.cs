@@ -16,6 +16,9 @@ namespace ZWebAPI.Models
         public IDictionary<string, string> Sort { get; set; } = new Dictionary<string, string>(StringComparer.InvariantCultureIgnoreCase);
 
         /// <inheritdoc />
+        public string? Search { get; set; }
+
+        /// <inheritdoc />
         public int StartRow { get; set; }
     }
 }

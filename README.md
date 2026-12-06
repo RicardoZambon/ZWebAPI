@@ -79,9 +79,59 @@ ZWebAPI does not depend on a mapping library. Where it turns entities into list 
 application passes the projection:
 
 ```csharp
-// Filters and sort run on the entity, then the projection turns the page into list models.
+// Filters run on the entity. The projection turns it into list models, then sort and paging run on them.
 ListResult<UserListModel> result = await query.ToListResultAsync(parameters,
     q => q.Select(x => new UserListModel { ID = x.ID, Name = x.Name }));
+```
+
+Paging, sort and search come from the list parameters:
+
+- `StartRow` is how many rows to skip. `EndRow` is how many rows to take.
+- A page never has more than `ListPaging.MaxPageSize` rows, 1000 by default. A request with no
+  `EndRow` gets that many. Change it once at startup if needed.
+- `Sort` maps a list model field to `asc` or `desc`, for example `{ "name": "desc" }`. Fields apply
+  in the order sent. A field counts only when the database can order by it: a property with a
+  setter that the projection sets by name. Any other field is ignored. Ties are broken by `ID`,
+  so pages stay stable.
+- A list whose projection cannot be read is neither sorted nor given a stable order: one that
+  builds the list model through a constructor, or with `Join`, `GroupJoin`, `SelectMany`, `OfType`
+  or `Cast`, as C# query syntax with a `join` does. The client's sort is ignored. Order the source
+  by `ID` in the service, before the projection, to keep its pages stable.
+- With no `Sort`, the order the service set before the projection stays, and `ID` breaks its
+  ties. A list the service did not order comes back ordered by `ID`, unless its projection cannot
+  be read; see above.
+- `Search` is the quick search text. Each word must appear in at least one list model property
+  marked with `[QuickSearch]`. It runs before the count, so `totalRows` counts only the matches.
+  Wildcards in the text are matched as written: `50%` finds "50%".
+- Exports apply the same search and sort but are not paged. They stop at their own row cap instead.
+
+Mark the list model properties the quick search looks in. Only text properties count:
+
+```csharp
+public class UserListModel
+{
+    public long ID { get; set; }
+
+    [QuickSearch]
+    public string? Name { get; set; }
+
+    [QuickSearch]
+    public string? Email { get; set; }
+}
+```
+
+Case and accents follow the database column's collation. To ignore both on SQL Server, whatever
+the columns use, set the collation once at startup. It applies to every list in the application,
+so set it only when every database the application searches knows that collation:
+
+```csharp
+ListSearch.Collation = "Latin1_General_CI_AI";
+```
+
+A request with a search:
+
+```json
+{ "startRow": 0, "endRow": 100, "filters": { "isActive": true }, "sort": { "name": "asc" }, "search": "ana silva" }
 ```
 
 The projection is a `Func<IQueryable<TSrc>, IQueryable<TDest>>`, so a hand-written `Select` or a
