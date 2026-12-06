@@ -394,9 +394,13 @@ namespace ZWebAPI.ExtensionMethods
             Expression current = expression;
             while (current is MethodCallExpression call && call.Arguments.Count > 0 && IsQuerySource(call.Arguments[0]))
             {
+                // The step that builds the list model: a Select, or the result selector of a Join,
+                // GroupJoin or SelectMany, as C# query syntax writes a join. Either way it is the
+                // last argument, and a lambda that returns the list model.
                 if (call.Method.DeclaringType == typeof(Queryable)
-                    && call.Method.Name == nameof(Queryable.Select)
-                    && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression lambda }
+                    && call.Method.Name is nameof(Queryable.Select) or nameof(Queryable.Join)
+                        or nameof(Queryable.GroupJoin) or nameof(Queryable.SelectMany)
+                    && call.Arguments[^1] is UnaryExpression { Operand: LambdaExpression lambda }
                     && lambda.ReturnType == type)
                 {
                     return lambda.Body is MemberInitExpression init
