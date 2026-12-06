@@ -84,14 +84,47 @@ ListResult<UserListModel> result = await query.ToListResultAsync(parameters,
     q => q.Select(x => new UserListModel { ID = x.ID, Name = x.Name }));
 ```
 
-Paging and sort come from the list parameters:
+Paging, sort and search come from the list parameters:
 
 - `StartRow` is how many rows to skip. `EndRow` is how many rows to take.
 - A page never has more than `ListPaging.MaxPageSize` rows, 1000 by default. A request with no
   `EndRow` gets that many. Change it once at startup if needed.
 - `Sort` maps a list model field to `asc` or `desc`, for example `{ "name": "desc" }`. Fields apply
   in the order sent. Unknown fields are ignored. Ties are broken by `ID`, so pages stay stable.
-- Exports apply the same sort but are not paged. They stop at their own row cap instead.
+  With no `Sort`, the order the service set stays, and when it is the query's last step, `ID`
+  breaks its ties too.
+- `Search` is the quick search text. Each word must appear in at least one list model property
+  marked with `[QuickSearch]`. It runs before the count, so `totalRows` counts only the matches.
+  Wildcards in the text are matched as written: `50%` finds "50%".
+- Exports apply the same search and sort but are not paged. They stop at their own row cap instead.
+
+Mark the list model properties the quick search looks in. Only text properties count:
+
+```csharp
+public class UserListModel
+{
+    public long ID { get; set; }
+
+    [QuickSearch]
+    public string? Name { get; set; }
+
+    [QuickSearch]
+    public string? Email { get; set; }
+}
+```
+
+Case and accents follow the database column's collation. To ignore both on SQL Server, whatever
+the columns use, set the collation once at startup:
+
+```csharp
+ListSearch.Collation = "Latin1_General_CI_AI";
+```
+
+A request with a search:
+
+```json
+{ "startRow": 0, "endRow": 100, "filters": { "isActive": true }, "sort": { "name": "asc" }, "search": "ana silva" }
+```
 
 The projection is a `Func<IQueryable<TSrc>, IQueryable<TDest>>`, so a hand-written `Select` or a
 source-generated projection method both fit.

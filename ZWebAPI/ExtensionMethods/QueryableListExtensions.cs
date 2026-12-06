@@ -9,7 +9,7 @@ using ZWebAPI.Interfaces;
 namespace ZWebAPI.ExtensionMethods
 {
     /// <summary>
-    /// Extension methods to materialize a filtered/sorted <see cref="IQueryable{T}"/> into either a paginated <see cref="ListResult{T}"/> envelope or an <see cref="ExportResult"/>.
+    /// Extension methods to materialize a filtered, searched and sorted <see cref="IQueryable{T}"/> into either a paginated <see cref="ListResult{T}"/> envelope or an <see cref="ExportResult"/>.
     /// </summary>
     public static class QueryableListExtensions
     {
@@ -46,14 +46,16 @@ namespace ZWebAPI.ExtensionMethods
 
             // No GetRange here: an export is not a page, so the list page cap must not cut it. The
             // export row cap below guards the size instead.
-            int totalRows = await CountAsync(query);
+            // Search runs on the list model, before the count, so the cap sees only the matches.
+            IQueryable<TDest> projected = projection(query).ApplySearch(parameters);
+            int totalRows = HasSearch(parameters) ? await CountAsync(projected) : await CountAsync(query);
             if (totalRows > ExportConstants.MaxExportRows)
             {
                 throw new ExportRowLimitExceededException(ExportConstants.MaxExportRows);
             }
 
             // Sort runs on the list model, so the export matches the order the client sees.
-            List<TDest> items = await ToListAsync(projection(query).ApplySort(parameters));
+            List<TDest> items = await ToListAsync(projected.ApplySort(parameters));
 
             return listExporter.Export(items, format, fileBaseName);
         }
@@ -86,6 +88,7 @@ namespace ZWebAPI.ExtensionMethods
 
             // No GetRange here: an export is not a page, so the list page cap must not cut it. The
             // export row cap below guards the size instead.
+            query = query.ApplySearch(parameters);
             int totalRows = await CountAsync(query);
             if (totalRows > ExportConstants.MaxExportRows)
             {
@@ -116,10 +119,12 @@ namespace ZWebAPI.ExtensionMethods
             ArgumentNullException.ThrowIfNull(parameters);
             ArgumentNullException.ThrowIfNull(projection);
 
-            int totalRows = await CountAsync(query);
+            // Search runs on the list model, before the count, so the total counts only the matches.
+            IQueryable<TDest> projected = projection(query).ApplySearch(parameters);
+            int totalRows = HasSearch(parameters) ? await CountAsync(projected) : await CountAsync(query);
 
             // Sort runs on the list model, so the client sorts by the fields it sees.
-            List<TDest> items = await ToListAsync(projection(query).ApplySort(parameters).GetRange(parameters));
+            List<TDest> items = await ToListAsync(projected.ApplySort(parameters).GetRange(parameters));
 
             return ListResult<TDest>.From(items, totalRows);
         }
@@ -139,6 +144,7 @@ namespace ZWebAPI.ExtensionMethods
             ArgumentNullException.ThrowIfNull(query);
             ArgumentNullException.ThrowIfNull(parameters);
 
+            query = query.ApplySearch(parameters);
             int totalRows = await CountAsync(query);
 
             List<TDest> items = await ToListAsync(query.ApplySort(parameters).GetRange(parameters));
@@ -148,6 +154,12 @@ namespace ZWebAPI.ExtensionMethods
         #endregion
 
         #region Private methods
+        // Without a search the count stays on the source query, as before, rather than the projection.
+        private static bool HasSearch(IListParameters parameters)
+        {
+            return !string.IsNullOrWhiteSpace(parameters.Search);
+        }
+
         private static Task<int> CountAsync<T>(IQueryable<T> query)
         {
             if (query.Provider is IAsyncQueryProvider)

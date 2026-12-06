@@ -1,0 +1,309 @@
+using ZWebAPI.Exporters;
+using ZWebAPI.ExtensionMethods;
+using ZWebAPI.Interfaces;
+using ZWebAPI.Models;
+using ZWebAPI.UnitTests.Factories;
+using ZWebAPI.UnitTests.Fakes;
+using ZWebAPI.UnitTests.Fakes.EntitiesFake;
+
+namespace ZWebAPI.UnitTests.ExtensionMethods
+{
+    /// <summary>
+    /// Tests for the quick search of list queries and the tie-breaker of an unsorted list.
+    /// </summary>
+    public class QueryableSearchExtensionsTests
+    {
+        /// <summary>
+        /// Test the ApplySearch should keep every row when no text is sent.
+        /// </summary>
+        /// <param name="search">The search text.</param>
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   ")]
+        public void ApplySearch_Pass_KeepsEveryRowWithoutText(string? search)
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters(search));
+
+            // Assert
+            result.Select(x => x.ID).Should().BeEquivalentTo(new long[] { 1, 2, 3, 4 });
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should match a word anywhere in any marked property.
+        /// </summary>
+        /// <param name="search">The search text.</param>
+        /// <param name="expected">The IDs expected.</param>
+        [Theory]
+        [InlineData("lph", new long[] { 1 })]
+        [InlineData("Delta", new long[] { 2 })]
+        [InlineData("off", new long[] { 3, 4 })]
+        public void ApplySearch_Pass_MatchesAnyMarkedProperty(string search, long[] expected)
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters(search));
+
+            // Assert
+            result.Select(x => x.ID).Should().BeEquivalentTo(expected);
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should need every word to match, each in any marked property.
+        /// </summary>
+        /// <param name="search">The search text.</param>
+        /// <param name="expected">The IDs expected.</param>
+        [Theory]
+        [InlineData("Alpha Gamma", new long[] { 1 })]
+        [InlineData("  Gamma   Alpha ", new long[] { 1 })]
+        [InlineData("Alpha Delta", new long[0])]
+        public void ApplySearch_Pass_NeedsEveryWord(string search, long[] expected)
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters(search));
+
+            // Assert
+            result.Select(x => x.ID).Should().BeEquivalentTo(expected);
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should read LIKE wildcards in the text as the characters themselves.
+        /// </summary>
+        /// <param name="search">The search text.</param>
+        /// <param name="expected">The IDs expected.</param>
+        [Theory]
+        [InlineData("50%", new long[] { 3 })]
+        [InlineData("5_0", new long[0])]
+        [InlineData("[x]", new long[] { 4 })]
+        public void ApplySearch_Pass_EscapesWildcards(string search, long[] expected)
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters(search));
+
+            // Assert
+            result.Select(x => x.ID).Should().BeEquivalentTo(expected);
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should not search a property without the attribute.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_IgnoresUnmarkedProperties()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters("CODE-2"));
+
+            // Assert
+            result.Should().BeEmpty();
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should return the query itself when the model has no marked property.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_ReturnsTheQueryWithoutMarkedProperties()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities;
+
+            // Act
+            IQueryable<EntityFake> result = query.ApplySearch(Parameters("Alpha"));
+
+            // Assert
+            result.Should().BeSameAs(query);
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should count only the first <see cref="ListSearch.MaxWords"/> words.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_StopsAtTheWordLimit()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            int previous = ListSearch.MaxWords;
+            ListSearch.MaxWords = 1;
+
+            try
+            {
+                // Act
+                IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters("Alpha Delta"));
+
+                // Assert
+                result.Select(x => x.ID).Should().BeEquivalentTo(new long[] { 1 });
+            }
+            finally
+            {
+                ListSearch.MaxWords = previous;
+            }
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should compare with <see cref="ListSearch.Collation"/> when one is set.
+        /// The in-memory provider cannot run a collation, so the test reads the query it builds.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_UsesTheConfiguredCollation()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            string? previous = ListSearch.Collation;
+            ListSearch.Collation = "Latin1_General_CI_AI";
+
+            try
+            {
+                // Act
+                IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters("joao"));
+
+                // Assert
+                result.Expression.ToString().Should().Contain("Collate").And.Contain("Latin1_General_CI_AI");
+            }
+            finally
+            {
+                ListSearch.Collation = previous;
+            }
+        }
+
+        /// <summary>
+        /// Test the MaxWords should refuse zero or less.
+        /// </summary>
+        [Fact]
+        public void MaxWords_Fail_RefusesZero()
+        {
+            // Act
+            Action act = () => ListSearch.MaxWords = 0;
+
+            // Assert
+            act.Should().Throw<ArgumentOutOfRangeException>();
+        }
+
+        /// <summary>
+        /// Test the ToListResultAsync should count only the rows the search matches.
+        /// </summary>
+        /// <returns>A task.</returns>
+        [Fact]
+        public async Task ToListResultAsync_Pass_CountsOnlyTheMatches()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IListParameters parameters = Parameters("off");
+            parameters.EndRow = 1;
+
+            // Act
+            ListResult<SearchableListModelFake> result = await context.Entities.ToListResultAsync(parameters, ProjectionFakeFactory.ToSearchableListModel);
+
+            // Assert
+            result.TotalRows.Should().Be(2);
+            result.Items.Should().ContainSingle();
+        }
+
+        /// <summary>
+        /// Test the ToListResultAsync should count every row when no text is sent.
+        /// </summary>
+        /// <returns>A task.</returns>
+        [Fact]
+        public async Task ToListResultAsync_Pass_CountsEveryRowWithoutText()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            ListResult<SearchableListModelFake> result = await context.Entities.ToListResultAsync(Parameters(null), ProjectionFakeFactory.ToSearchableListModel);
+
+            // Assert
+            result.TotalRows.Should().Be(4);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should break the ties of the caller's order by ID when the client sends no sort.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_BreaksTiesOfTheCallersOrderByID()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities.OrderByDescending(x => x.ParentID);
+
+            // Act
+            IQueryable<EntityFake> result = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            result.Expression.ToString().Should().Contain("ThenBy(x => x.ID)");
+            result.Select(x => x.ID).Should().Equal(2, 3, 4, 1);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should leave the caller's order as it is when it already sorts by ID.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_KeepsAnOrderThatAlreadySortsByID()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities.OrderBy(x => x.ParentID).ThenByDescending(x => x.ID);
+
+            // Act
+            IQueryable<EntityFake> result = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            result.Should().BeSameAs(query);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should leave an unordered query as it is when the client sends no sort.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_KeepsAnUnorderedQuery()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities.Where(x => x.Age > 0);
+
+            // Act
+            IQueryable<EntityFake> result = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            result.Should().BeSameAs(query);
+        }
+
+        private static ListParametersModel Parameters(string? search)
+        {
+            return new ListParametersModel { Search = search };
+        }
+
+        private static IQueryable<SearchableListModelFake> Searchable(DbContextFake context)
+        {
+            return ProjectionFakeFactory.ToSearchableListModel(context.Entities);
+        }
+
+        private static DbContextFake Seed()
+        {
+            DbContextFake context = DbContextFakeFactory.Create();
+
+            context.Entities.AddRange(
+                new EntityFake { ID = 1, Name = "Alpha", Age = 10, ParentID = null, Child = new ChildFake { ID = 11, Name = "Gamma" } },
+                new EntityFake { ID = 2, Name = "Beta", Age = 20, ParentID = 5, Child = new ChildFake { ID = 12, Name = "Delta" } },
+                new EntityFake { ID = 3, Name = "50% off", Age = 30, ParentID = 5 },
+                new EntityFake { ID = 4, Name = "500 off [x]", Age = 40, ParentID = 5 });
+            context.SaveChanges();
+
+            return context;
+        }
+    }
+}

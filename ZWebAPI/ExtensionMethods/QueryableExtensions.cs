@@ -1,8 +1,10 @@
 ﻿// Ignore Spelling: Queryable
 
 using Microsoft.EntityFrameworkCore;
+using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using System.Reflection;
+using ZWebAPI.Attributes;
 using ZWebAPI.Enums;
 using ZWebAPI.Interfaces;
 using ZWebAPI.Models;
@@ -112,7 +114,9 @@ namespace ZWebAPI.ExtensionMethods
 
             if (parameters?.Sort is not { Count: > 0 } sort)
             {
-                return query;
+                // No sort from the client: keep the caller's order. When that order is the last step
+                // of the query, break its ties by ID so pages neither repeat nor skip rows.
+                return ThenByKeyWhenOrdered(query);
             }
 
             IOrderedQueryable<TEntity>? ordered = null;
@@ -141,6 +145,59 @@ namespace ZWebAPI.ExtensionMethods
             }
 
             return ordered;
+        }
+
+        /// <summary>
+        /// Filters a query by the quick search text in <see cref="IListParameters.Search"/>.
+        /// </summary>
+        /// <remarks>
+        /// The text is split into words on white space; only the first <see cref="ListSearch.MaxWords"/>
+        /// count. Each word must appear in at least one <see cref="string"/> property of
+        /// <typeparamref name="TEntity"/> marked with <see cref="QuickSearchAttribute"/>. The match is a
+        /// <c>LIKE '%word%'</c> with the wildcards in the word escaped, so <c>50%</c> means the text
+        /// itself. Case and accents follow the column's collation, or <see cref="ListSearch.Collation"/>
+        /// when set. With no text, or no marked property, the query is returned as it is.
+        /// </remarks>
+        /// <typeparam name="TEntity">The type of the entity, usually the list model.</typeparam>
+        /// <param name="query">The query.</param>
+        /// <param name="parameters">The parameters.</param>
+        /// <returns>The filtered query.</returns>
+        public static IQueryable<TEntity> ApplySearch<TEntity>(this IQueryable<TEntity> query, IListParameters parameters)
+        {
+            ArgumentNullException.ThrowIfNull(query);
+
+            string[] words = SplitSearch(parameters?.Search);
+            PropertyInfo[] properties = GetQuickSearchProperties(typeof(TEntity));
+            if (words.Length == 0 || properties.Length == 0)
+            {
+                return query;
+            }
+
+            ParameterExpression parameter = Expression.Parameter(typeof(TEntity), "x");
+            Expression? allWords = null;
+
+            foreach (string word in words)
+            {
+                ConstantExpression pattern = Expression.Constant($"%{EscapeLike(word)}%");
+                Expression? anyProperty = null;
+
+                foreach (PropertyInfo property in properties)
+                {
+                    MemberExpression value = Expression.Property(parameter, property);
+                    Expression compared = ListSearch.Collation is { Length: > 0 } collation
+                        ? Expression.Call(CollateMethod, Expression.Constant(EF.Functions), value, Expression.Constant(collation))
+                        : value;
+                    Expression match = Expression.AndAlso(
+                        Expression.NotEqual(value, Expression.Constant(null, typeof(string))),
+                        Expression.Call(LikeWithEscapeMethod, Expression.Constant(EF.Functions), compared, pattern, Expression.Constant(LikeEscape)));
+
+                    anyProperty = anyProperty is null ? match : Expression.OrElse(anyProperty, match);
+                }
+
+                allWords = allWords is null ? anyProperty : Expression.AndAlso(allWords, anyProperty!);
+            }
+
+            return query.Where(Expression.Lambda<Func<TEntity, bool>>(allWords!, parameter));
         }
 
         /// <summary>
@@ -260,6 +317,96 @@ namespace ZWebAPI.ExtensionMethods
         #endregion
 
         #region Private methods
+        private const string LikeEscape = "\\";
+
+        private static readonly ConcurrentDictionary<Type, PropertyInfo[]> QuickSearchProperties = new();
+
+        private static readonly MethodInfo LikeWithEscapeMethod = typeof(DbFunctionsExtensions).GetMethod(
+            nameof(DbFunctionsExtensions.Like),
+            [typeof(DbFunctions), typeof(string), typeof(string), typeof(string)])!;
+
+        private static readonly MethodInfo CollateMethod = typeof(RelationalDbFunctionsExtensions)
+            .GetMethod(nameof(RelationalDbFunctionsExtensions.Collate))!
+            .MakeGenericMethod(typeof(string));
+
+        private static string EscapeLike(string word)
+        {
+            return word
+                .Replace(LikeEscape, LikeEscape + LikeEscape, StringComparison.Ordinal)
+                .Replace("%", LikeEscape + "%", StringComparison.Ordinal)
+                .Replace("_", LikeEscape + "_", StringComparison.Ordinal)
+                .Replace("[", LikeEscape + "[", StringComparison.Ordinal);
+        }
+
+        private static PropertyInfo[] GetQuickSearchProperties(Type type)
+        {
+            return QuickSearchProperties.GetOrAdd(type, static t => t
+                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.PropertyType == typeof(string)
+                    && property.CanRead
+                    && property.GetIndexParameters().Length == 0
+                    && property.IsDefined(typeof(QuickSearchAttribute), inherit: true))
+                .ToArray());
+        }
+
+        private static string[] SplitSearch(string? search)
+        {
+            if (string.IsNullOrWhiteSpace(search))
+            {
+                return [];
+            }
+
+            return search
+                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(ListSearch.MaxWords)
+                .ToArray();
+        }
+
+        private static bool IsOrderingCall(Expression? expression)
+        {
+            return expression is MethodCallExpression { Method.DeclaringType: Type declaring } call
+                && declaring == typeof(Queryable)
+                && call.Method.Name is nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending)
+                    or nameof(Queryable.ThenBy) or nameof(Queryable.ThenByDescending);
+        }
+
+        private static IQueryable<TEntity> ThenByKeyWhenOrdered<TEntity>(IQueryable<TEntity> query)
+        {
+            if (!IsOrderingCall(query.Expression))
+            {
+                return query;
+            }
+
+            PropertyInfo? key = FindSortableProperty<TEntity>("ID");
+            if (key is null || OrdersBy(query.Expression, key.Name))
+            {
+                return query;
+            }
+
+            return OrderByProperty(query, key, descending: false, thenBy: true);
+        }
+
+        private static bool OrdersBy(Expression expression, string propertyName)
+        {
+            // Walks the chain of OrderBy/ThenBy calls, looking for one that already sorts by the key.
+            Expression current = expression;
+            while (IsOrderingCall(current))
+            {
+                MethodCallExpression step = (MethodCallExpression)current;
+                if (step.Arguments[1] is UnaryExpression { Operand: LambdaExpression { Body: MemberExpression member } }
+                    && member.Expression is ParameterExpression
+                    && member.Member.Name == propertyName)
+                {
+                    return true;
+                }
+
+                current = step.Arguments[0];
+            }
+
+            return false;
+        }
+
         private static Expression<Func<TEntity, bool>>? BuildLambda<TEntity>(Expression body, ParameterExpression parameter)
             => Expression.Lambda<Func<TEntity, bool>>(body, parameter);
 
