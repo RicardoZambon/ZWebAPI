@@ -367,6 +367,52 @@ namespace ZWebAPI.UnitTests.ExtensionMethods
         }
 
         /// <summary>
+        /// Test the ApplySort should read the members a join's result sets, as C# query syntax with a
+        /// join builds it, and sort by them.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_SortsAListBuiltWithAJoin()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<SearchableListModelFake> query =
+                from entity in context.Entities
+                join child in context.Children on entity.ChildID equals child.ID
+                select new SearchableListModelFake { ID = entity.ID, Name = entity.Name, ChildName = child.Name };
+            ListParametersModel parameters = new();
+            parameters.Sort["childName"] = "desc";
+
+            // Act
+            IQueryable<SearchableListModelFake> result = query.ApplySort(parameters);
+
+            // Assert
+            result.Select(x => x.ChildName).Should().Equal("Gamma", "Delta");
+            result.Expression.ToString().Should().Contain("ThenBy(x => x.ID)");
+        }
+
+        /// <summary>
+        /// Test the ApplySort should still refuse a join whose result is built through a constructor.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_RefusesAJoinBuiltThroughAConstructor()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<RecordListModelFake> query =
+                from entity in context.Entities
+                join child in context.Children on entity.ChildID equals child.ID
+                select new RecordListModelFake(entity.ID, child.Name);
+            ListParametersModel parameters = new();
+            parameters.Sort["name"] = "asc";
+
+            // Act
+            IQueryable<RecordListModelFake> result = query.ApplySort(parameters);
+
+            // Assert
+            result.Should().BeSameAs(query);
+        }
+
+        /// <summary>
         /// Test the ApplySort should look through steps that keep the row type, such as Distinct or
         /// TagWith, and still refuse an ID the projection does not set.
         /// </summary>

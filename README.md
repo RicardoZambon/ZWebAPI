@@ -93,10 +93,14 @@ Paging, sort and search come from the list parameters:
   in the order sent. A field counts only when the database can order by it: a property with a
   setter that the projection sets by name. Any other field is ignored. Ties are broken by `ID`,
   so pages stay stable.
+- The projection may be a `Select`, or the result of a `Join`, `GroupJoin` or `SelectMany`, as C#
+  query syntax with a `join` writes it, as long as it sets the list model's members by name.
+- A join in the projection must keep one row per source row, so use a left join. With no search,
+  `totalRows` counts the source rows, so an inner join that drops rows makes the count too high.
 - A list whose projection cannot be read is neither sorted nor given a stable order: one that
-  builds the list model through a constructor, or with `Join`, `GroupJoin`, `SelectMany`, `OfType`
-  or `Cast`, as C# query syntax with a `join` does. The client's sort is ignored. Order the source
-  by `ID` in the service, before the projection, to keep its pages stable.
+  builds the list model through a constructor, or with `OfType` or `Cast`. The client's sort is
+  ignored. Order the source by `ID` in the service, before the projection, to keep its pages
+  stable.
 - With no `Sort`, the order the service set before the projection stays, and `ID` breaks its
   ties. A list the service did not order comes back ordered by `ID`, unless its projection cannot
   be read; see above.
