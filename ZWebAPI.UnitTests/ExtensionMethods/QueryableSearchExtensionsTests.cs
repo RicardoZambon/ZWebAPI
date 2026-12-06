@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using ZWebAPI.Exporters;
 using ZWebAPI.ExtensionMethods;
 using ZWebAPI.Interfaces;
@@ -341,6 +342,89 @@ namespace ZWebAPI.UnitTests.ExtensionMethods
             // Assert
             result.Expression.ToString().Should().Contain("OrderBy(x => x.Name)").And.NotContain("x.ID");
             result.Select(x => x.Name).Should().Equal("50% off", "500 off [x]", "Alpha", "Beta");
+        }
+
+        /// <summary>
+        /// Test the ApplySort should refuse to sort a query it cannot read, rather than build one the
+        /// database may not translate: a projection through a constructor.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_RefusesAProjectionThroughAConstructor()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<RecordListModelFake> query = context.Entities.Select(x => new RecordListModelFake(x.ID, x.Name));
+            ListParametersModel parameters = new();
+            parameters.Sort["name"] = "asc";
+
+            // Act
+            IQueryable<RecordListModelFake> sorted = query.ApplySort(parameters);
+            IQueryable<RecordListModelFake> unsorted = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            sorted.Should().BeSameAs(query);
+            unsorted.Should().BeSameAs(query);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should look through steps that keep the row type, such as Distinct or
+        /// TagWith, and still refuse an ID the projection does not set.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_LooksThroughStepsThatKeepTheRowType()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<SearchableListModelFake> query = context.Entities
+                .Select(x => new SearchableListModelFake { Name = x.Name })
+                .Distinct()
+                .TagWith("list");
+            ListParametersModel parameters = new();
+            parameters.Sort["name"] = "desc";
+
+            // Act
+            IQueryable<SearchableListModelFake> sorted = query.ApplySort(parameters);
+            IQueryable<SearchableListModelFake> unsorted = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            sorted.Expression.ToString().Should().Contain("OrderByDescending(x => x.Name)").And.NotContain("x.ID");
+            unsorted.Should().BeSameAs(query);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should not take an order inside a filter for the outer query's order.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_IgnoresAnOrderInsideAFilter()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities.Where(x => context.Entities.OrderBy(y => y.Age).Select(y => y.ID).Contains(x.ID));
+
+            // Act
+            IQueryable<EntityFake> result = query.ApplySort(new ListParametersModel());
+
+            // Assert
+            result.Expression.ToString().Should().EndWith("OrderBy(x => x.ID)");
+        }
+
+        /// <summary>
+        /// Test the ToListResultAsync of a projected query should break the ties of the service's
+        /// order by ID during a search too.
+        /// </summary>
+        /// <returns>A task.</returns>
+        [Fact]
+        public async Task ToListResultAsync_Pass_BreaksTiesDuringASearchWithoutAProjection()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<SearchableListModelFake> query = Searchable(context).OrderByDescending(x => x.Age > 15);
+
+            // Act
+            ListResult<SearchableListModelFake> result = await query.ToListResultAsync(Parameters("off"));
+
+            // Assert
+            result.Items.Select(x => x.ID).Should().Equal(3, 4);
         }
 
         /// <summary>

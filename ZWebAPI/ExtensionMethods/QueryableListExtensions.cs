@@ -89,7 +89,8 @@ namespace ZWebAPI.ExtensionMethods
 
             // No GetRange here: an export is not a page, so the list page cap must not cut it. The
             // export row cap below guards the size instead.
-            query = query.ApplySearch(parameters);
+            // Stable before the search, which would hide the service's order from the tie-breaker.
+            query = query.EnsureStableOrder().ApplySearch(parameters);
             int totalRows = await CountAsync(query);
             if (totalRows > ExportConstants.MaxExportRows)
             {
@@ -146,7 +147,8 @@ namespace ZWebAPI.ExtensionMethods
             ArgumentNullException.ThrowIfNull(query);
             ArgumentNullException.ThrowIfNull(parameters);
 
-            query = query.ApplySearch(parameters);
+            // Stable before the search, which would hide the service's order from the tie-breaker.
+            query = query.EnsureStableOrder().ApplySearch(parameters);
             int totalRows = await CountAsync(query);
 
             List<TDest> items = await ToListAsync(query.ApplySort(parameters).GetRange(parameters));

@@ -382,44 +382,76 @@ namespace ZWebAPI.ExtensionMethods
             [typeof(string), typeof(StringComparison)])!;
 
         /// <summary>
-        /// The members the query's projection sets, when the query ends in a projection into
-        /// <paramref name="type"/> that names them; <c>null</c> when it does not, such as an entity query.
-        /// Steps a list adds after the projection (filters, orders, paging) are looked through.
+        /// The members of <paramref name="type"/> the query can order by. <c>null</c> means every
+        /// member: the query reads the entity, or a list in memory, as it is. Otherwise it is the
+        /// members a projection into <paramref name="type"/> sets by name. When the query cannot be
+        /// read, such as a projection through a constructor, the set is empty: sorting is refused
+        /// rather than risking a query the database cannot translate. Steps that keep the row type,
+        /// such as filters, orders, paging, <c>Distinct</c> or <c>AsNoTracking</c>, are looked through.
         /// </summary>
         private static HashSet<string>? GetProjectedMembers(Expression expression, Type type)
         {
             Expression current = expression;
-            while (current is MethodCallExpression { Method.DeclaringType: Type declaring } call && declaring == typeof(Queryable))
+            while (current is MethodCallExpression call && call.Arguments.Count > 0 && IsQuerySource(call.Arguments[0]))
             {
-                if (call.Method.Name == nameof(Queryable.Select)
+                if (call.Method.DeclaringType == typeof(Queryable)
+                    && call.Method.Name == nameof(Queryable.Select)
                     && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression lambda }
                     && lambda.ReturnType == type)
                 {
-                    return lambda.Body switch
-                    {
-                        MemberInitExpression init => init.Bindings.Select(binding => binding.Member.Name).ToHashSet(StringComparer.Ordinal),
-                        NewExpression { Members: not null } created => created.Members.Select(member => member.Name).ToHashSet(StringComparer.Ordinal),
-                        _ => null,
-                    };
+                    return lambda.Body is MemberInitExpression init
+                        ? init.Bindings.Select(binding => binding.Member.Name).ToHashSet(StringComparer.Ordinal)
+                        : [];
                 }
 
-                if (call.Method.Name is not (nameof(Queryable.Where) or nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending)
-                    or nameof(Queryable.ThenBy) or nameof(Queryable.ThenByDescending) or nameof(Queryable.Skip) or nameof(Queryable.Take)))
+                if (ElementTypeOf(call.Type) != type || ElementTypeOf(call.Arguments[0].Type) != type)
                 {
-                    return null;
+                    // A step that changes the row type in a way not read here.
+                    return [];
                 }
 
                 current = call.Arguments[0];
             }
 
-            return null;
+            // The query's own source: an entity set, or a list in memory, of this very type.
+            return ElementTypeOf(current.Type) == type ? null : [];
         }
 
+        private static bool IsQuerySource(Expression expression)
+        {
+            return ElementTypeOf(expression.Type) is not null;
+        }
+
+        private static Type? ElementTypeOf(Type type)
+        {
+            if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IQueryable<>))
+            {
+                return type.GetGenericArguments()[0];
+            }
+
+            return type.GetInterfaces()
+                .FirstOrDefault(face => face.IsGenericType && face.GetGenericTypeDefinition() == typeof(IQueryable<>))
+                ?.GetGenericArguments()[0];
+        }
+
+        /// <summary>
+        /// Whether the outer query orders its rows at any of its own steps, before or after a
+        /// projection. Orders inside a filter or a projection, such as a subquery, do not count.
+        /// </summary>
         private static bool HasOrdering(Expression expression)
         {
-            OrderingFinder finder = new();
-            finder.Visit(expression);
-            return finder.Found;
+            Expression current = expression;
+            while (current is MethodCallExpression call && call.Arguments.Count > 0 && IsQuerySource(call.Arguments[0]))
+            {
+                if (IsOrderingCall(call))
+                {
+                    return true;
+                }
+
+                current = call.Arguments[0];
+            }
+
+            return false;
         }
 
         private static string EscapeLike(string word)
@@ -640,25 +672,6 @@ namespace ZWebAPI.ExtensionMethods
         private sealed class SearchPattern(string value)
         {
             public string Value { get; } = value;
-        }
-
-        /// <summary>
-        /// Finds whether an expression orders its rows anywhere.
-        /// </summary>
-        private sealed class OrderingFinder : ExpressionVisitor
-        {
-            public bool Found { get; private set; }
-
-            protected override Expression VisitMethodCall(MethodCallExpression node)
-            {
-                if (IsOrderingCall(node))
-                {
-                    Found = true;
-                    return node;
-                }
-
-                return base.VisitMethodCall(node);
-            }
         }
         #endregion
     }
