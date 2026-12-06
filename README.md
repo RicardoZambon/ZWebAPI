@@ -91,11 +91,15 @@ Paging, sort and search come from the list parameters:
   `EndRow` gets that many. Change it once at startup if needed.
 - `Sort` maps a list model field to `asc` or `desc`, for example `{ "name": "desc" }`. Fields apply
   in the order sent. A field counts only when the database can order by it: a property with a
-  setter that the projection sets by name. Any other field is ignored. A projection that builds
-  the list model through a constructor cannot be read, so its list is not sorted. Ties are broken
-  by `ID`, so pages stay stable.
+  setter that the projection sets by name. Any other field is ignored. Ties are broken by `ID`,
+  so pages stay stable.
+- A list whose projection cannot be read is neither sorted nor given a stable order: one that
+  builds the list model through a constructor, or with `Join`, `GroupJoin`, `SelectMany`, `OfType`
+  or `Cast`, as C# query syntax with a `join` does. The client's sort is ignored. Order the source
+  by `ID` in the service, before the projection, to keep its pages stable.
 - With no `Sort`, the order the service set before the projection stays, and `ID` breaks its
-  ties. A list the service did not order comes back ordered by `ID`.
+  ties. A list the service did not order comes back ordered by `ID`, unless its projection cannot
+  be read; see below.
 - `Search` is the quick search text. Each word must appear in at least one list model property
   marked with `[QuickSearch]`. It runs before the count, so `totalRows` counts only the matches.
   Wildcards in the text are matched as written: `50%` finds "50%".
