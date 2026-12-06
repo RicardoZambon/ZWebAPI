@@ -99,7 +99,7 @@ Paging, sort and search come from the list parameters:
   by `ID` in the service, before the projection, to keep its pages stable.
 - With no `Sort`, the order the service set before the projection stays, and `ID` breaks its
   ties. A list the service did not order comes back ordered by `ID`, unless its projection cannot
-  be read; see below.
+  be read; see above.
 - `Search` is the quick search text. Each word must appear in at least one list model property
   marked with `[QuickSearch]`. It runs before the count, so `totalRows` counts only the matches.
   Wildcards in the text are matched as written: `50%` finds "50%".
