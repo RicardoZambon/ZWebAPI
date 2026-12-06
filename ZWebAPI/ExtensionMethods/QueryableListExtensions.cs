@@ -46,8 +46,9 @@ namespace ZWebAPI.ExtensionMethods
 
             // No GetRange here: an export is not a page, so the list page cap must not cut it. The
             // export row cap below guards the size instead.
+            // Stable before the projection, where the service's own order can still take a tie-breaker.
             // Search runs on the list model, before the count, so the cap sees only the matches.
-            IQueryable<TDest> projected = projection(query).ApplySearch(parameters);
+            IQueryable<TDest> projected = projection(query.EnsureStableOrder()).ApplySearch(parameters);
             int totalRows = HasSearch(parameters) ? await CountAsync(projected) : await CountAsync(query);
             if (totalRows > ExportConstants.MaxExportRows)
             {
@@ -119,8 +120,9 @@ namespace ZWebAPI.ExtensionMethods
             ArgumentNullException.ThrowIfNull(parameters);
             ArgumentNullException.ThrowIfNull(projection);
 
+            // Stable before the projection, where the service's own order can still take a tie-breaker.
             // Search runs on the list model, before the count, so the total counts only the matches.
-            IQueryable<TDest> projected = projection(query).ApplySearch(parameters);
+            IQueryable<TDest> projected = projection(query.EnsureStableOrder()).ApplySearch(parameters);
             int totalRows = HasSearch(parameters) ? await CountAsync(projected) : await CountAsync(query);
 
             // Sort runs on the list model, so the client sorts by the fields it sees.

@@ -21,7 +21,8 @@ namespace ZWebAPI.Models
         /// Gets or sets the database collation the quick search compares with, such as
         /// <c>Latin1_General_CI_AI</c> on SQL Server to ignore both case and accents. <c>null</c>, the
         /// default, keeps the column's own collation. The database must know the collation; the
-        /// in-memory provider supports none. Set it once at startup.
+        /// in-memory provider supports none. It applies to every list query in the application. Set it
+        /// once at startup.
         /// </summary>
         public static string? Collation { get; set; }
 

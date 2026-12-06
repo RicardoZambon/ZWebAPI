@@ -266,10 +266,10 @@ namespace ZWebAPI.UnitTests.ExtensionMethods
         }
 
         /// <summary>
-        /// Test the ApplySort should leave an unordered query as it is when the client sends no sort.
+        /// Test the ApplySort should order an unordered query by ID when the client sends no sort.
         /// </summary>
         [Fact]
-        public void ApplySort_Pass_KeepsAnUnorderedQuery()
+        public void ApplySort_Pass_OrdersAnUnorderedQueryByID()
         {
             // Arrange
             using DbContextFake context = Seed();
@@ -279,7 +279,126 @@ namespace ZWebAPI.UnitTests.ExtensionMethods
             IQueryable<EntityFake> result = query.ApplySort(new ListParametersModel());
 
             // Assert
+            result.Expression.ToString().Should().Contain("OrderBy(x => x.ID)");
+        }
+
+        /// <summary>
+        /// Test the ApplySort should keep the order of a query ordered before its projection.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_KeepsAnOrderSetBeforeTheProjection()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<SearchableListModelFake> query = ProjectionFakeFactory.ToSearchableListModel(context.Entities.OrderByDescending(x => x.Age));
+
+            // Act
+            IQueryable<SearchableListModelFake> result = query.ApplySort(new ListParametersModel());
+
+            // Assert
             result.Should().BeSameAs(query);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should ignore a property the database cannot order by: one computed in
+        /// code, or one the projection does not set.
+        /// </summary>
+        /// <param name="field">The field the client sends.</param>
+        /// <param name="property">The property it names.</param>
+        [Theory]
+        [InlineData("label", "Label")]
+        [InlineData("note", "Note")]
+        public void ApplySort_Pass_IgnoresFieldsTheQueryCannotOrderBy(string field, string property)
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            ListParametersModel parameters = new();
+            parameters.Sort[field] = "asc";
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySort(parameters);
+
+            // Assert
+            result.Expression.ToString().Should().NotContain($"x => x.{property})");
+            result.Select(x => x.ID).Should().HaveCount(4);
+        }
+
+        /// <summary>
+        /// Test the ApplySort should not order by ID when the projection does not set it.
+        /// </summary>
+        [Fact]
+        public void ApplySort_Pass_SkipsAnIDTheProjectionDoesNotSet()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<SearchableListModelFake> query = context.Entities.Select(x => new SearchableListModelFake { Name = x.Name });
+            ListParametersModel parameters = new();
+            parameters.Sort["name"] = "asc";
+
+            // Act
+            IQueryable<SearchableListModelFake> result = query.ApplySort(parameters);
+
+            // Assert
+            result.Expression.ToString().Should().Contain("OrderBy(x => x.Name)").And.NotContain("x.ID");
+            result.Select(x => x.Name).Should().Equal("50% off", "500 off [x]", "Alpha", "Beta");
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should send the pattern as a parameter, not as text in the query.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_SendsThePatternAsAParameter()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = Searchable(context).ApplySearch(Parameters("Alpha"));
+
+            // Assert
+            result.Expression.ToString().Should().NotContain("%Alpha%");
+            result.Select(x => x.ID).Should().Equal(1);
+        }
+
+        /// <summary>
+        /// Test the ApplySearch should match a list in memory, ignoring case.
+        /// </summary>
+        [Fact]
+        public void ApplySearch_Pass_MatchesAListInMemory()
+        {
+            // Arrange
+            IQueryable<SearchableListModelFake> query = new List<SearchableListModelFake>
+            {
+                new() { ID = 1, Name = "Alpha", ChildName = "Gamma" },
+                new() { ID = 2, Name = "Beta" },
+                new() { ID = 3, Name = null, ChildName = "50% off" },
+            }.AsQueryable();
+
+            // Act
+            IQueryable<SearchableListModelFake> result = query.ApplySearch(Parameters("GAMMA alp"));
+            IQueryable<SearchableListModelFake> literal = query.ApplySearch(Parameters("50%"));
+
+            // Assert
+            result.Select(x => x.ID).Should().Equal(1);
+            literal.Select(x => x.ID).Should().Equal(3);
+        }
+
+        /// <summary>
+        /// Test the ToListResultAsync should break the ties of the service's order by ID, before the projection.
+        /// </summary>
+        /// <returns>A task.</returns>
+        [Fact]
+        public async Task ToListResultAsync_Pass_BreaksTiesOfTheServicesOrderBeforeTheProjection()
+        {
+            // Arrange
+            using DbContextFake context = Seed();
+            IQueryable<EntityFake> query = context.Entities.OrderByDescending(x => x.ParentID);
+
+            // Act
+            ListResult<SearchableListModelFake> result = await query.ToListResultAsync(new ListParametersModel(), ProjectionFakeFactory.ToSearchableListModel);
+
+            // Assert
+            result.Items.Select(x => x.ID).Should().Equal(2, 3, 4, 1);
         }
 
         private static ListParametersModel Parameters(string? search)

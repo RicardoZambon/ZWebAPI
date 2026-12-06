@@ -90,9 +90,11 @@ Paging, sort and search come from the list parameters:
 - A page never has more than `ListPaging.MaxPageSize` rows, 1000 by default. A request with no
   `EndRow` gets that many. Change it once at startup if needed.
 - `Sort` maps a list model field to `asc` or `desc`, for example `{ "name": "desc" }`. Fields apply
-  in the order sent. Unknown fields are ignored. Ties are broken by `ID`, so pages stay stable.
-  With no `Sort`, the order the service set stays, and when it is the query's last step, `ID`
-  breaks its ties too.
+  in the order sent. A field counts only when the database can order by it: a property with a
+  setter that the projection sets. Any other field is ignored. Ties are broken by `ID`, so pages
+  stay stable.
+- With no `Sort`, the order the service set before the projection stays, and `ID` breaks its
+  ties. A list the service did not order comes back ordered by `ID`.
 - `Search` is the quick search text. Each word must appear in at least one list model property
   marked with `[QuickSearch]`. It runs before the count, so `totalRows` counts only the matches.
   Wildcards in the text are matched as written: `50%` finds "50%".
@@ -114,7 +116,8 @@ public class UserListModel
 ```
 
 Case and accents follow the database column's collation. To ignore both on SQL Server, whatever
-the columns use, set the collation once at startup:
+the columns use, set the collation once at startup. It applies to every list in the application,
+so set it only when every database the application searches knows that collation:
 
 ```csharp
 ListSearch.Collation = "Latin1_General_CI_AI";

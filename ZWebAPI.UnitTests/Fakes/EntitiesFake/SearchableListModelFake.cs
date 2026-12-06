@@ -24,5 +24,11 @@ namespace ZWebAPI.UnitTests.Fakes.EntitiesFake
 
         /// <summary>Gets or sets a code that is shown but not searched.</summary>
         public string? Code { get; set; }
+
+        /// <summary>Gets or sets a note the projection never sets.</summary>
+        public string? Note { get; set; }
+
+        /// <summary>Gets a label computed in code, which a database cannot order by.</summary>
+        public string Label => $"{Name} ({ID})";
     }
 }

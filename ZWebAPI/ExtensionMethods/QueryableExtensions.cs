@@ -1,6 +1,7 @@
 ﻿// Ignore Spelling: Queryable
 
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Query;
 using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -98,11 +99,12 @@ namespace ZWebAPI.ExtensionMethods
         /// <remarks>
         /// Each key names a public property of <typeparamref name="TEntity"/> (case-insensitive) and
         /// each value is <c>asc</c> or <c>desc</c>; anything other than <c>desc</c>/<c>descending</c>
-        /// sorts ascending. Keys apply in the order sent. Unknown properties and properties that are
-        /// not simple values (collections, nested objects) are ignored, so the client cannot reach
-        /// anything outside the list model. When at least one field applies, the <c>ID</c> property,
-        /// if any, is added last so pages stay stable. With no sort, the query is returned as it is,
-        /// keeping any order the caller set.
+        /// sorts ascending. Keys apply in the order sent. Only simple values the query can order by
+        /// count: a property with a setter that the projection sets, when the query ends in one. Any
+        /// other field is ignored, so the client cannot reach anything outside the list model or make
+        /// the query fail. When at least one field applies, the <c>ID</c> property, when it counts too,
+        /// is added last so pages stay stable. With no field that applies, the caller's order is kept
+        /// and made stable: see <see cref="EnsureStableOrder{TEntity}(IQueryable{TEntity})"/>.
         /// </remarks>
         /// <typeparam name="TEntity">The type of the entity.</typeparam>
         /// <param name="query">The query.</param>
@@ -114,17 +116,16 @@ namespace ZWebAPI.ExtensionMethods
 
             if (parameters?.Sort is not { Count: > 0 } sort)
             {
-                // No sort from the client: keep the caller's order. When that order is the last step
-                // of the query, break its ties by ID so pages neither repeat nor skip rows.
-                return ThenByKeyWhenOrdered(query);
+                return query.EnsureStableOrder();
             }
 
             IOrderedQueryable<TEntity>? ordered = null;
             HashSet<string> sortedProperties = new(StringComparer.Ordinal);
+            HashSet<string>? projected = GetProjectedMembers(query.Expression, typeof(TEntity));
 
             foreach (KeyValuePair<string, string> field in sort)
             {
-                PropertyInfo? property = FindSortableProperty<TEntity>(field.Key);
+                PropertyInfo? property = FindSortableProperty<TEntity>(field.Key, projected);
                 if (property is null || !sortedProperties.Add(property.Name))
                 {
                     continue;
@@ -135,16 +136,48 @@ namespace ZWebAPI.ExtensionMethods
 
             if (ordered is null)
             {
-                return query;
+                // Every field was unknown: the same as no sort.
+                return query.EnsureStableOrder();
             }
 
-            PropertyInfo? key = FindSortableProperty<TEntity>("ID");
+            PropertyInfo? key = FindSortableProperty<TEntity>("ID", projected);
             if (key is not null && sortedProperties.Add(key.Name))
             {
                 ordered = OrderByProperty(ordered, key, descending: false, thenBy: true);
             }
 
             return ordered;
+        }
+
+        /// <summary>
+        /// Makes the order of a query stable for paging, by its <c>ID</c> property.
+        /// </summary>
+        /// <remarks>
+        /// A query that ends in an order gets <c>ThenBy(ID)</c>, unless it already orders by <c>ID</c>.
+        /// A query with no order anywhere gets <c>OrderBy(ID)</c>; without it the database may return
+        /// a page's rows in any order, so rows could repeat or go missing between pages. A query
+        /// ordered before a later step, such as a projection, is left as it is: apply this before
+        /// that step. Nothing changes when the query has no <c>ID</c> it can order by.
+        /// </remarks>
+        /// <typeparam name="TEntity">The type of the entity.</typeparam>
+        /// <param name="query">The query.</param>
+        /// <returns>The query, in a stable order where possible.</returns>
+        public static IQueryable<TEntity> EnsureStableOrder<TEntity>(this IQueryable<TEntity> query)
+        {
+            ArgumentNullException.ThrowIfNull(query);
+
+            PropertyInfo? key = FindSortableProperty<TEntity>("ID", GetProjectedMembers(query.Expression, typeof(TEntity)));
+            if (key is null)
+            {
+                return query;
+            }
+
+            if (IsOrderingCall(query.Expression))
+            {
+                return OrdersBy(query.Expression, key.Name) ? query : OrderByProperty(query, key, descending: false, thenBy: true);
+            }
+
+            return HasOrdering(query.Expression) ? query : OrderByProperty(query, key, descending: false, thenBy: false);
         }
 
         /// <summary>
@@ -155,8 +188,11 @@ namespace ZWebAPI.ExtensionMethods
         /// count. Each word must appear in at least one <see cref="string"/> property of
         /// <typeparamref name="TEntity"/> marked with <see cref="QuickSearchAttribute"/>. The match is a
         /// <c>LIKE '%word%'</c> with the wildcards in the word escaped, so <c>50%</c> means the text
-        /// itself. Case and accents follow the column's collation, or <see cref="ListSearch.Collation"/>
-        /// when set. With no text, or no marked property, the query is returned as it is.
+        /// itself, and the pattern is sent as a parameter. Case and accents follow the column's
+        /// collation, or <see cref="ListSearch.Collation"/> when set. A query that is not run by
+        /// Entity Framework, such as a list in memory, matches with a case-insensitive
+        /// <see cref="string.Contains(string, StringComparison)"/> instead. With no text, or no marked
+        /// property, the query is returned as it is.
         /// </remarks>
         /// <typeparam name="TEntity">The type of the entity, usually the list model.</typeparam>
         /// <param name="query">The query.</param>
@@ -173,24 +209,36 @@ namespace ZWebAPI.ExtensionMethods
                 return query;
             }
 
+            bool runByEntityFramework = query.Provider is IAsyncQueryProvider;
             ParameterExpression parameter = Expression.Parameter(typeof(TEntity), "x");
             Expression? allWords = null;
 
             foreach (string word in words)
             {
-                ConstantExpression pattern = Expression.Constant($"%{EscapeLike(word)}%");
+                // Read from an object, as a captured variable is, so the database gets a parameter and
+                // reuses one plan for every search instead of compiling one per text.
+                Expression pattern = Expression.Property(
+                    Expression.Constant(new SearchPattern(runByEntityFramework ? $"%{EscapeLike(word)}%" : word)),
+                    nameof(SearchPattern.Value));
                 Expression? anyProperty = null;
 
                 foreach (PropertyInfo property in properties)
                 {
                     MemberExpression value = Expression.Property(parameter, property);
-                    Expression compared = ListSearch.Collation is { Length: > 0 } collation
-                        ? Expression.Call(CollateMethod, Expression.Constant(EF.Functions), value, Expression.Constant(collation))
-                        : value;
-                    Expression match = Expression.AndAlso(
-                        Expression.NotEqual(value, Expression.Constant(null, typeof(string))),
-                        Expression.Call(LikeWithEscapeMethod, Expression.Constant(EF.Functions), compared, pattern, Expression.Constant(LikeEscape)));
+                    Expression found;
+                    if (runByEntityFramework)
+                    {
+                        Expression compared = ListSearch.Collation is { Length: > 0 } collation
+                            ? Expression.Call(CollateMethod, Expression.Constant(EF.Functions), value, Expression.Constant(collation))
+                            : value;
+                        found = Expression.Call(LikeWithEscapeMethod, Expression.Constant(EF.Functions), compared, pattern, Expression.Constant(LikeEscape));
+                    }
+                    else
+                    {
+                        found = Expression.Call(value, ContainsIgnoringCaseMethod, pattern, Expression.Constant(StringComparison.OrdinalIgnoreCase));
+                    }
 
+                    Expression match = Expression.AndAlso(Expression.NotEqual(value, Expression.Constant(null, typeof(string))), found);
                     anyProperty = anyProperty is null ? match : Expression.OrElse(anyProperty, match);
                 }
 
@@ -329,6 +377,51 @@ namespace ZWebAPI.ExtensionMethods
             .GetMethod(nameof(RelationalDbFunctionsExtensions.Collate))!
             .MakeGenericMethod(typeof(string));
 
+        private static readonly MethodInfo ContainsIgnoringCaseMethod = typeof(string).GetMethod(
+            nameof(string.Contains),
+            [typeof(string), typeof(StringComparison)])!;
+
+        /// <summary>
+        /// The members the query's projection sets, when the query ends in a projection into
+        /// <paramref name="type"/> that names them; <c>null</c> when it does not, such as an entity query.
+        /// Steps a list adds after the projection (filters, orders, paging) are looked through.
+        /// </summary>
+        private static HashSet<string>? GetProjectedMembers(Expression expression, Type type)
+        {
+            Expression current = expression;
+            while (current is MethodCallExpression { Method.DeclaringType: Type declaring } call && declaring == typeof(Queryable))
+            {
+                if (call.Method.Name == nameof(Queryable.Select)
+                    && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression lambda }
+                    && lambda.ReturnType == type)
+                {
+                    return lambda.Body switch
+                    {
+                        MemberInitExpression init => init.Bindings.Select(binding => binding.Member.Name).ToHashSet(StringComparer.Ordinal),
+                        NewExpression { Members: not null } created => created.Members.Select(member => member.Name).ToHashSet(StringComparer.Ordinal),
+                        _ => null,
+                    };
+                }
+
+                if (call.Method.Name is not (nameof(Queryable.Where) or nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending)
+                    or nameof(Queryable.ThenBy) or nameof(Queryable.ThenByDescending) or nameof(Queryable.Skip) or nameof(Queryable.Take)))
+                {
+                    return null;
+                }
+
+                current = call.Arguments[0];
+            }
+
+            return null;
+        }
+
+        private static bool HasOrdering(Expression expression)
+        {
+            OrderingFinder finder = new();
+            finder.Visit(expression);
+            return finder.Found;
+        }
+
         private static string EscapeLike(string word)
         {
             return word
@@ -369,22 +462,6 @@ namespace ZWebAPI.ExtensionMethods
                 && declaring == typeof(Queryable)
                 && call.Method.Name is nameof(Queryable.OrderBy) or nameof(Queryable.OrderByDescending)
                     or nameof(Queryable.ThenBy) or nameof(Queryable.ThenByDescending);
-        }
-
-        private static IQueryable<TEntity> ThenByKeyWhenOrdered<TEntity>(IQueryable<TEntity> query)
-        {
-            if (!IsOrderingCall(query.Expression))
-            {
-                return query;
-            }
-
-            PropertyInfo? key = FindSortableProperty<TEntity>("ID");
-            if (key is null || OrdersBy(query.Expression, key.Name))
-            {
-                return query;
-            }
-
-            return OrderByProperty(query, key, descending: false, thenBy: true);
         }
 
         private static bool OrdersBy(Expression expression, string propertyName)
@@ -480,7 +557,7 @@ namespace ZWebAPI.ExtensionMethods
             return query;
         }
 
-        private static PropertyInfo? FindSortableProperty<TEntity>(string name)
+        private static PropertyInfo? FindSortableProperty<TEntity>(string name, HashSet<string>? projected)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
@@ -498,7 +575,10 @@ namespace ZWebAPI.ExtensionMethods
                 return null;
             }
 
-            if (property is null || !property.CanRead || property.GetIndexParameters().Length > 0)
+            // A property without a setter is computed in code, and one the projection does not set has
+            // no value in the query: the database cannot order by either.
+            if (property is null || !property.CanRead || !property.CanWrite || property.GetIndexParameters().Length > 0
+                || (projected is not null && !projected.Contains(property.Name)))
             {
                 return null;
             }
@@ -549,6 +629,36 @@ namespace ZWebAPI.ExtensionMethods
                 Expression.Quote(keySelector));
 
             return (IOrderedQueryable<TEntity>)query.Provider.CreateQuery<TEntity>(call);
+        }
+        #endregion
+
+        #region Nested types
+        /// <summary>
+        /// Holds a search pattern so the query reads it as a member, which Entity Framework sends as
+        /// a parameter, rather than as a constant it would write into the SQL.
+        /// </summary>
+        private sealed class SearchPattern(string value)
+        {
+            public string Value { get; } = value;
+        }
+
+        /// <summary>
+        /// Finds whether an expression orders its rows anywhere.
+        /// </summary>
+        private sealed class OrderingFinder : ExpressionVisitor
+        {
+            public bool Found { get; private set; }
+
+            protected override Expression VisitMethodCall(MethodCallExpression node)
+            {
+                if (IsOrderingCall(node))
+                {
+                    Found = true;
+                    return node;
+                }
+
+                return base.VisitMethodCall(node);
+            }
         }
         #endregion
     }
