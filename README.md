@@ -95,6 +95,8 @@ Paging, sort and search come from the list parameters:
   so pages stay stable.
 - The projection may be a `Select`, or the result of a `Join`, `GroupJoin` or `SelectMany`, as C#
   query syntax with a `join` writes it, as long as it sets the list model's members by name.
+- A join in the projection must keep one row per source row, so use a left join. With no search,
+  `totalRows` counts the source rows, so an inner join that drops rows makes the count too high.
 - A list whose projection cannot be read is neither sorted nor given a stable order: one that
   builds the list model through a constructor, or with `OfType` or `Cast`. The client's sort is
   ignored. Order the source by `ID` in the service, before the projection, to keep its pages
